@@ -1005,16 +1005,24 @@ class PreviewWindow(QWidget):
             self.last_time = time.time()
             self.frame_count = 0
 
-        # Update Laplacian bar (log10 scale: 1→0%, 5→~44%, 40→100%)
+        # Update Laplacian bar (log10 scale: 1→0%, 5→~44%, 40→100%).
+        # On a 200×200 centre crop, as standa_stacker does: the full 5 MP
+        # frame cost ~20 ms per frame on the GUI thread. Laplacian variance
+        # is a per-pixel statistic, so the thresholds keep their meaning.
         try:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
+            fh, fw = frame.shape[:2]
+            cy, cx = fh // 2, fw // 2
+            crop = frame[max(0, cy - 100):cy + 100, max(0, cx - 100):cx + 100]
+            gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if crop.ndim == 3 else crop
             lap = float(cv2.Laplacian(gray, cv2.CV_64F).var())
             bar_val = int(np.log10(max(1.0, lap)) / 1.6 * 1000)
             self._lap_bar.setValue(min(1000, bar_val))
             self._lap_label.setText(f"Focus: {lap:.0f}")
             color = "#dddddd" if lap > 20 else "#ee7733" if lap > 5 else "#0077bb"
-            self._lap_bar.setStyleSheet(
-                f"QProgressBar::chunk {{ background-color: {color}; }}")
+            if color != getattr(self, "_lap_color", None):   # restyle only on change
+                self._lap_color = color
+                self._lap_bar.setStyleSheet(
+                    f"QProgressBar::chunk {{ background-color: {color}; }}")
         except Exception:
             pass
             
