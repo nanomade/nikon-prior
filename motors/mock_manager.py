@@ -64,8 +64,12 @@ class MockMotorManager:
         self.move_units("X", dx_mm)
         self.move_units("Y", dy_mm)
 
-    def home(self, axis: str):
-        self._positions_steps[axis] = 0
+    def home(self, axis: str | None = None):
+        """Zero one axis, or all of them (as the ProScan's Z) when None."""
+        if axis is None:
+            self.home_all_axes()
+        else:
+            self._positions_steps[axis] = 0
 
     def home_all_axes(self):
         for axis in list(self._positions_steps):

@@ -69,6 +69,10 @@ class PriorMotorManager:
         self._poll_thread: threading.Thread | None = None
         self._poll_stop = threading.Event()
         self._pos_time: float = 0.0          # time.monotonic() of the last P reply
+        # A P reply sent before a zero must not land after it: home() bumps
+        # the generation, and a reply from an older generation is dropped.
+        self._pos_lock = threading.Lock()
+        self._pos_gen = 0
 
     # ------------------------------------------------------------------
     # Config
@@ -251,6 +255,7 @@ class PriorMotorManager:
 
     def _refresh_positions(self):
         """Read hardware position and update internal cache."""
+        gen = self._pos_gen
         resp = self._send("P")
         if resp is None:
             return
@@ -260,8 +265,11 @@ class PriorMotorManager:
                 x, y, z = int(parts[0]), int(parts[1]), int(parts[2])
             except ValueError:
                 return
-            self._pos["X"], self._pos["Y"], self._pos["Z"] = x, y, z
-            self._pos_time = time.monotonic()
+            with self._pos_lock:
+                if gen != self._pos_gen:          # a zero happened meanwhile
+                    return
+                self._pos["X"], self._pos["Y"], self._pos["Z"] = x, y, z
+                self._pos_time = time.monotonic()
 
     def get_position(self, axis: str) -> int:
         """Return current position in encoder counts."""
@@ -409,7 +417,10 @@ class PriorMotorManager:
         Physical homing (move to hardware limit) is not supported here.
         """
         self._send("Z")
-        self._pos = {ax: 0 for ax in _AXES}
+        with self._pos_lock:
+            self._pos = {ax: 0 for ax in _AXES}
+            self._pos_gen += 1
+            self._pos_time = time.monotonic()
 
     def stop(self):
         """Soft stop (decelerate)."""

@@ -120,3 +120,34 @@ def test_mock_camera_display_path():
     assert s2 == s1 + 1 and not f1.any()
     ok, raw = cam.read()                         # read() stays unprocessed
     assert ok and raw.any()
+
+
+def test_zero_is_not_undone_by_a_poll_reply_from_before_it(prior):
+    """'Zero position here' while the poller's P is in flight: the old
+    position from that reply must not overwrite the zero."""
+    real_send = prior._send
+    fired = []
+
+    def send(cmd):
+        resp = real_send(cmd)
+        if cmd == "P" and not fired:
+            fired.append(1)
+            prior.home()                     # zero lands between reply and parse
+        return resp
+    prior._send = send
+    prior._refresh_positions()
+    assert prior._pos == {"X": 0, "Y": 0, "Z": 0}
+    assert prior.get_position_units_cached("X") == 0.0
+    prior._send = real_send
+    prior._refresh_positions()               # later polls apply as normal
+    assert prior._pos["X"] == 1000
+
+
+def test_mock_zero_here_zeroes_all_axes():
+    from motors.mock_manager import MockMotorManager
+    mm = MockMotorManager()
+    mm.move_units("X", 1.5)
+    mm.move_units("Y", -2.0)
+    mm.home()                                # as StageControlWindow._zero_here calls it
+    assert mm.get_position_units_cached("X") == 0.0
+    assert mm.get_position_units_cached("Y") == 0.0
