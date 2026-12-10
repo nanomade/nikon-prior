@@ -40,6 +40,11 @@ SENSOR_WIDTH  = 2464
 SENSOR_HEIGHT = 2056
 
 # Default live-feed reduction factor
+# Exposure limits (µs). Auto exposure stops at 1 s; manual may go to the
+# camera's maximum (read at runtime; EXPOSURE_MAX_US is only the fallback).
+AUTO_EXPOSURE_MAX_US = 1_000_000
+EXPOSURE_MIN_US = 10
+EXPOSURE_MAX_US = 10_000_000
 DEFAULT_LIVE_FACTOR = 1   # 1× → full resolution 2464×2056 (max detail)
 
 try:
@@ -406,7 +411,13 @@ class AlviumCameraManager:
 
         # Capture mode (or live fallback without streaming)
         try:
+            # The grab must outlast the exposure (manual exposure can run to
+            # several seconds), plus readout and transfer.
             timeout = 5000 if self._mode == "capture" else 2000
+            try:
+                timeout = max(timeout, int(self.get_exposure_us() / 1000) + 2000)
+            except Exception:
+                pass
             frame = self._cam.get_frame(timeout_ms=timeout)
             img = self._debayer(frame)
             if self._mode == "live":
@@ -451,10 +462,24 @@ class AlviumCameraManager:
     # Exposure / gain helpers
     # ------------------------------------------------------------------
 
-    def set_exposure_us(self, exposure_us: float):
-        """Set exposure time in microseconds."""
+    def exposure_range_us(self) -> tuple[float, float]:
+        """(min, max) ExposureTime the camera accepts, in µs."""
         if self._cam:
-            self._cam.get_feature_by_name("ExposureTime").set(float(exposure_us))
+            try:
+                lo, hi = self._cam.get_feature_by_name("ExposureTime").get_range()
+                return float(lo), float(hi)
+            except Exception:
+                pass
+        return float(EXPOSURE_MIN_US), float(EXPOSURE_MAX_US)
+
+    def set_exposure_us(self, exposure_us: float):
+        """Set exposure time in microseconds, clamped to the camera's range."""
+        if self._cam:
+            lo, hi = self.exposure_range_us()
+            us = min(max(float(exposure_us), lo), hi)
+            if us != float(exposure_us):
+                logger.info("Exposure %.0f µs clamped to %.0f µs (camera range)", exposure_us, us)
+            self._cam.get_feature_by_name("ExposureTime").set(us)
 
     def get_exposure_us(self) -> float:
         if self._cam:
@@ -472,8 +497,17 @@ class AlviumCameraManager:
         return 0.0
 
     def set_auto_exposure(self, enabled: bool):
+        """Continuous auto exposure, capped at AUTO_EXPOSURE_MAX_US (1 s).
+        Manual exposure may go longer (up to the camera's own maximum)."""
         mode = "Continuous" if enabled else "Off"
         if self._cam:
+            if enabled:
+                cap = min(AUTO_EXPOSURE_MAX_US, self.exposure_range_us()[1])
+                try:
+                    self._cam.get_feature_by_name("ExposureAutoMax").set(float(cap))
+                    logger.info("ExposureAutoMax → %.0f µs", cap)
+                except Exception as exc:
+                    logger.warning("Could not set ExposureAutoMax: %s", exc)
             self._cam.get_feature_by_name("ExposureAuto").set(mode)
 
     def set_balance_ratio(self, channel: str, value: float):
@@ -600,6 +634,7 @@ class MockCameraManager:
         return True, frame
 
     def set_exposure_us(self, _): pass
+    def exposure_range_us(self): return float(EXPOSURE_MIN_US), float(EXPOSURE_MAX_US)
     def get_exposure_us(self): return 10000.0
     def set_gain_db(self, _): pass
     def get_gain_db(self): return 0.0

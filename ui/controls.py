@@ -11,20 +11,23 @@ from PyQt5.QtGui import QColor, QPainter, QPen
 
 _PRESETS_FILE    = "focus_presets.json"
 _SETTINGS_FILE   = "ui_settings.json"
-_EXP_MIN_US = 10         # 10 µs minimum (0.01 ms)
-_EXP_MAX_US = 1_000_000  # 1 s maximum
+_EXP_MIN_US = 10           # 10 µs minimum (0.01 ms)
+_EXP_MAX_US = 10_000_000   # 10 s: manual may exceed auto exposure's 1 s cap
+                           # (camera_manager.AUTO_EXPOSURE_MAX_US); the camera
+                           # clamps to its own range
+_EXP_STEPS = 6000          # slider positions: ~0.2 % per step over 6 decades
 _OBJECTIVES = ["5x", "10x", "20x", "50x", "100x"]
 
 
 def _exp_from_pos(pos):
-    """Log-scale slider position (0–1000) → exposure in µs."""
-    return round(_EXP_MIN_US * (_EXP_MAX_US / _EXP_MIN_US) ** (pos / 1000.0))
+    """Log-scale slider position (0–_EXP_STEPS) → exposure in µs."""
+    return round(_EXP_MIN_US * (_EXP_MAX_US / _EXP_MIN_US) ** (pos / _EXP_STEPS))
 
 
 def _pos_from_exp(exp_us):
-    """Exposure in µs → log-scale slider position (0–1000)."""
+    """Exposure in µs → log-scale slider position (0–_EXP_STEPS)."""
     ratio = math.log(_EXP_MAX_US / _EXP_MIN_US)
-    return round(math.log(max(_EXP_MIN_US, exp_us) / _EXP_MIN_US) / ratio * 1000)
+    return round(math.log(max(_EXP_MIN_US, exp_us) / _EXP_MIN_US) / ratio * _EXP_STEPS)
 
 
 class _WheelGuard(QObject):
@@ -96,29 +99,30 @@ class ControlWindow(QWidget):
         grid.setColumnStretch(1, 1)
         grid.setColumnStretch(2, 0)
 
-        # --- Exposure (log scale, 0.01–1000 ms) ---
+        # --- Exposure (log scale, 0.01 ms – 10 s) ---
         grid.addWidget(QLabel("Exposure:"), 0, 0)
         self._exp_slider = QSlider(Qt.Horizontal)
-        self._exp_slider.setRange(0, 1000)
+        self._exp_slider.setRange(0, _EXP_STEPS)
         self._exp_text = QLineEdit()
         self._exp_text.setFixedWidth(72)
-        self._exp_text.setToolTip("Exposure in ms — edit and press Enter to set")
+        self._exp_text.setToolTip("Exposure in ms (0.01 – 10 000) — edit and press Enter to set.\n"
+                                 "Auto exposure stops at 1 s; beyond that is manual only.")
 
         def _on_exp_slider(pos):
-            exp_us = _exp_from_pos(pos)
-            self._exp_text.setText(f"{exp_us / 1000:.3f}")
-            controller.exposure_changed.emit(float(exp_us))
+            # Dragged: the slider's log step is the value.
+            self._exp_us = _exp_from_pos(pos)
+            self._exp_text.setText(f"{self._exp_us / 1000:.3f}")
+            controller.exposure_changed.emit(float(self._exp_us))
 
         def _on_exp_text_entered():
             try:
-                exp_us = max(_EXP_MIN_US, round(float(self._exp_text.text()) * 1000))
-                self._exp_slider.setValue(_pos_from_exp(exp_us))
+                self._set_exposure_us(round(float(self._exp_text.text()) * 1000))
             except ValueError:
                 pass
 
         self._exp_slider.valueChanged.connect(_on_exp_slider)
         self._exp_text.returnPressed.connect(_on_exp_text_entered)
-        self._exp_slider.setValue(_pos_from_exp(7000))  # 7 ms until presets/settings load
+        self._set_exposure_us(7000)  # 7 ms until presets/settings load
         grid.addWidget(self._exp_slider, 0, 1)
         grid.addWidget(self._exp_text, 0, 2)
 
@@ -242,6 +246,9 @@ class ControlWindow(QWidget):
         # --- Auto Exposure ---
         self._auto_exp_check = auto_exp_check = QCheckBox("Auto Exposure")
         auto_exp_check.setChecked(False)
+        auto_exp_check.setToolTip(
+            "Camera auto exposure, capped at 1 s.\n"
+            "Longer exposures (up to 10 s) are manual only.")
 
         def _on_auto_exposure(state):
             enabled = (state == Qt.Checked)
@@ -254,7 +261,7 @@ class ControlWindow(QWidget):
                 try:
                     current_us = preview.cap.get_exposure_us()
                     if current_us > 0:
-                        self._exp_slider.setValue(_pos_from_exp(round(current_us)))
+                        self._set_exposure_us(round(current_us))
                     db = preview.cap.get_gain_db()
                     if db >= 0:
                         self._gain_slider.setValue(int(round(db * 10)))
@@ -483,6 +490,16 @@ class ControlWindow(QWidget):
     # Magnification-based exposure
     # ------------------------------------------------------------------
 
+    def _set_exposure_us(self, exp_us):
+        """Set the exposure exactly (typed, preset, restored, read back): the
+        camera gets this value, and the slider only shows the nearest step."""
+        self._exp_us = int(min(_EXP_MAX_US, max(_EXP_MIN_US, round(exp_us))))
+        self._exp_slider.blockSignals(True)
+        self._exp_slider.setValue(_pos_from_exp(self._exp_us))
+        self._exp_slider.blockSignals(False)
+        self._exp_text.setText(f"{self._exp_us / 1000:.3f}")
+        self.controller.exposure_changed.emit(float(self._exp_us))
+
     def _on_mag_changed(self, mag):
         self._current_mag = mag
         if not self._mag_exp_check.isChecked():
@@ -490,7 +507,7 @@ class ControlWindow(QWidget):
         self._load_exposure_presets()  # re-read file so edits take effect without restart
         exp = self._exp_presets.get(mag)
         if exp is not None:
-            self._exp_slider.setValue(_pos_from_exp(exp))  # fires exposure signal
+            self._set_exposure_us(exp)  # fires exposure signal
 
     def _load_exposure_presets(self):
         try:
@@ -513,7 +530,7 @@ class ControlWindow(QWidget):
     def _save_exposure_preset(self):
         """Save the current exposure as the preset for the current magnification."""
         mag = self._mag_selector.currentText()
-        exp_us = _exp_from_pos(self._exp_slider.value())
+        exp_us = self._exp_us
         self._exp_presets[mag] = exp_us
         try:
             try:
@@ -615,7 +632,7 @@ class ControlWindow(QWidget):
         auto = self._auto_exp_check.isChecked()
         self.controller.auto_exposure_changed.emit(auto)
         if not auto:
-            self.controller.exposure_changed.emit(float(_exp_from_pos(self._exp_slider.value())))
+            self.controller.exposure_changed.emit(float(self._exp_us))
         self.controller.gain_changed.emit(self._gain_slider.value() / 10.0)
         self.controller.wb_red_changed.emit(self._wb_red_slider.value() / 20.0)
         self.controller.wb_blue_changed.emit(self._wb_blue_slider.value() / 20.0)
@@ -630,7 +647,7 @@ class ControlWindow(QWidget):
         if info is None:
             return
         exp_ms = info['exposure_ms']
-        exp_ui_ms = _exp_from_pos(self._exp_slider.value()) / 1000.0
+        exp_ui_ms = self._exp_us / 1000.0
         mode = "auto" if info['auto_exposure'] else "manual"
         print(f"[camera] after-init: exp={exp_ms:.3f}ms (UI={exp_ui_ms:.3f}ms)  "
               f"gain={info['gain_db']:.1f}dB  auto-exp={mode}")
@@ -640,7 +657,7 @@ class ControlWindow(QWidget):
 
     def get_exposure_ms(self) -> float:
         """Return the currently displayed exposure in milliseconds."""
-        return _exp_from_pos(self._exp_slider.value()) / 1000.0
+        return self._exp_us / 1000.0
 
     def get_imaging_metadata(self) -> dict:
         """Return a dict of all current imaging settings for metadata logging."""
@@ -678,7 +695,7 @@ class ControlWindow(QWidget):
         if info:
             exp_ms = info['exposure_ms']
             gain_db = info['gain_db']
-            demanded_ms = _exp_from_pos(self._exp_slider.value()) / 1000.0
+            demanded_ms = self._exp_us / 1000.0
             if info['auto_exposure']:
                 cam_str = f"  |  {exp_ms:.2f} ms  {gain_db:.1f} dB [AUTO]"
             else:
@@ -706,7 +723,7 @@ class ControlWindow(QWidget):
 
         # Exposure — restore only when mag-based presets are off
         if "exposure_us" in s and not self._mag_exp_check.isChecked():
-            self._exp_slider.setValue(_pos_from_exp(int(s["exposure_us"])))
+            self._set_exposure_us(int(s["exposure_us"]))
 
         if "gain_db" in s:
             self._gain_slider.setValue(int(round(float(s["gain_db"]) * 10)))
@@ -730,7 +747,7 @@ class ControlWindow(QWidget):
     def _save_settings(self):
         try:
             s = {
-                "exposure_us":     _exp_from_pos(self._exp_slider.value()),
+                "exposure_us":     self._exp_us,
                 "gain_db":         self._gain_slider.value() / 10.0,
                 "auto_exposure":   self._auto_exp_check.isChecked(),
                 "magnification":   self._mag_selector.currentText(),
