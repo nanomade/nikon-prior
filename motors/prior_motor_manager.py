@@ -4,7 +4,8 @@ Speaks the ProScan III ASCII serial protocol and exposes the same API as
 MockMotorManager so all UI panels work without modification.
 
 ProScan III serial defaults: 9600 baud, 8N1, no flow control.
-(Can be changed on the controller front panel — match whatever is set.)
+connect() finds the controller's current rate and moves it to TARGET_BAUD
+(38400; env NIKON_PRIOR_BAUD) with BAUD — see _BAUD_CODES.
 
 Key commands used:
   P            — query position → "x,y,z"  (encoder counts)
@@ -33,6 +34,16 @@ import serial.tools.list_ports
 
 _CONFIG_PATH = os.path.join(os.path.dirname(__file__), "step_config.json")
 _AXES = ("X", "Y", "Z")
+
+# Serial speed.  The controller ships at 9600; "BAUD b" changes the rate of
+# the port that sends it and the controller keeps it across power cycles (it
+# falls back to 9600 only after two power cycles with no command in between).
+# So the rate at connect is unknown: scan, as Prior advises, then switch to
+# TARGET_BAUD and verify.  At 9600 one P round trip is ~25 ms on the wire.
+# NIKON_PRIOR_BAUD=9600 keeps the controller where it is.
+_BAUD_CODES = {9600: "96", 19200: "19", 38400: "38"}   # switch targets
+_SCAN_BAUDS = (9600, 19200, 38400, 115200)             # rates tried at connect
+TARGET_BAUD = int(os.environ.get("NIKON_PRIOR_BAUD", "38400"))
 
 
 class PriorMotorManager:
@@ -81,22 +92,104 @@ class PriorMotorManager:
     # Connection
     # ------------------------------------------------------------------
 
-    def connect(self) -> bool:
-        """Open the serial connection and verify the controller responds."""
+    _serial_factory = staticmethod(serial.Serial)   # tests substitute a fake
+
+    def connect(self, target_baud: int | None = None) -> bool:
+        """Open the serial connection at whatever rate the controller is
+        using, then move it to target_baud (default TARGET_BAUD) and verify.
+        Raises if the controller answers at no rate."""
         port = self.port or self._autodetect_port()
         if port is None:
             raise RuntimeError("ProScan III: no serial port found")
-        self.ser = serial.Serial(
-            port=port, baudrate=self.baudrate,
+        self.port = port
+        target = TARGET_BAUD if target_baud is None else int(target_baud)
+
+        rate = self._find_baud(port, first=target)
+        if rate is None:
+            self.close()
+            raise RuntimeError(f"ProScan III: no reply on {port} at any of {_SCAN_BAUDS} baud")
+        if rate != target:
+            if target in _BAUD_CODES:
+                self._switch_baud(port, rate, target)
+            else:
+                print(f"[ProScan] {target} baud is not a switch target "
+                      f"({sorted(_BAUD_CODES)}); staying at {rate}")
+        self._refresh_positions()
+        print(f"[ProScan] connected on {port} at {self.baudrate} baud")
+        return True
+
+    def _open(self, port: str, baud: int):
+        """(Re)open the port at baud with an empty input buffer."""
+        if self.ser is not None:
+            try:
+                self.ser.close()
+            except Exception:
+                pass
+        self.ser = self._serial_factory(
+            port=port, baudrate=baud,
             bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
             stopbits=serial.STOPBITS_ONE,
             timeout=self.timeout, write_timeout=1.0,
         )
-        self.port = port
+        self.baudrate = baud
         self.ser.reset_input_buffer()
-        # Ping: read position; raises if no response
-        self._refresh_positions()
+
+    def _probe(self) -> bool:
+        """True if the controller answers P with three integers. Sends only a
+        bare CR (ends any half-received junk from a wrong-rate attempt) and
+        P — never a motion command."""
+        try:
+            self.ser.write(b"\r")
+            self.ser.flush()
+            time.sleep(0.05)
+            self.ser.reset_input_buffer()
+        except Exception:
+            return False
+        resp = self._send("P")
+        if not resp:
+            return False
+        parts = resp.split(",")
+        if len(parts) < 3:
+            return False
+        try:
+            [int(p) for p in parts[:3]]
+        except ValueError:
+            return False
         return True
+
+    def _find_baud(self, port: str, first: int | None = None) -> int | None:
+        """Open port at the rate the controller answers on; None if none."""
+        order = ([first] if first else []) + [b for b in _SCAN_BAUDS if b != first]
+        for baud in order:
+            try:
+                self._open(port, baud)
+            except Exception as exc:
+                print(f"[ProScan] cannot open {port} at {baud}: {exc}")
+                return None
+            if self._probe():
+                return baud
+        return None
+
+    def _switch_baud(self, port: str, old: int, new: int):
+        """Send BAUD at the old rate, reopen at the new one and verify; if the
+        controller does not answer there, go back (or rescan)."""
+        print(f"[ProScan] switching {old} -> {new} baud")
+        try:
+            with self._lock:
+                self.ser.write(f"BAUD {_BAUD_CODES[new]}\r".encode("ascii"))
+                self.ser.flush()
+                time.sleep(0.2)          # its reply, at either rate, is discarded
+        except Exception as exc:
+            print(f"[ProScan] BAUD command failed: {exc}")
+        self._open(port, new)
+        if self._probe():
+            return
+        print(f"[ProScan] no reply at {new} baud after BAUD; looking for the controller")
+        rate = self._find_baud(port, first=old)
+        if rate is None:
+            self.close()
+            raise RuntimeError(f"ProScan III: lost on {port} after BAUD {new}")
+        print(f"[ProScan] controller answers at {rate} baud; staying there")
 
     def _autodetect_port(self) -> str | None:
         """Prefer ports whose description mentions Prior or FTDI/USB-serial."""
