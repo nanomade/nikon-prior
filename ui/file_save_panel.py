@@ -6,7 +6,7 @@ Provides a richer save interface than the basic buttons in controls.py:
   • Sample name field
   • Selectable metadata tags: timestamp, magnification, exposure, X/Y position
   • Live filename preview
-  • Save View (PNG, saves the rendered preview with overlays)
+  • Save View (PNG, the preview as seen, at full camera resolution)
   • Capture Frame (PNG, saves raw camera frame without overlays)
 """
 
@@ -85,7 +85,7 @@ class FileSavePanel(QWidget):
         # ── Buttons ────────────────────────────────────────────────────────
         btn_row = QHBoxLayout()
         save_view_btn = QPushButton("Save View (PNG)")
-        save_view_btn.setToolTip("Save the rendered preview image (with overlays, scale bar, etc.)")
+        save_view_btn.setToolTip("Save the preview as seen (scale bar, HUD, overlays) at full camera resolution")
         save_view_btn.clicked.connect(self._save_view)
         btn_row.addWidget(save_view_btn)
 
@@ -197,12 +197,15 @@ class FileSavePanel(QWidget):
         self._save_settings()
         filename = self._build_filename("png")
         path = self._full_path(filename)
-        pixmap = self.preview.image_label.pixmap()
-        if pixmap:
-            ox, oy = self.preview.display_offset
-            cropped = pixmap.copy(ox, oy, pixmap.width() - 2 * ox, pixmap.height() - 2 * oy)
-            cropped.save(path, "PNG")
-            self._status_label.setText(f"Saved: {filename}")
+        # Full-resolution frame + every visible annotation (vision/saved_view.py).
+        # Saving the on-screen pixmap gave a window-sized file and lost what was
+        # drawn in the letterbox bars (the scale bar).
+        img = self.preview.render_saved_view()
+        if img is not None:
+            if cv2.imwrite(path, img):
+                self._status_label.setText(f"Saved: {filename}")
+            else:
+                self._status_label.setText(f"Could not write {filename}")
         else:
             self._status_label.setText("No frame to save.")
 

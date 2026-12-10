@@ -770,6 +770,16 @@ class PreviewWindow(QWidget):
         self.display_scale = (sx, sy)
         self.display_crop = (cx0, cy0)
         self._last_raw_frame = frame
+        # Save View (vision/saved_view.py): the frame region shown, where it
+        # sits in the display, and the display before any annotation.
+        if self.native_zoom:
+            dh_, dw_ = display.shape[:2]
+            self._view_img_rect = (0, 0, dw_, dh_)
+            self._view_src_rect = (max(0, cx0), max(0, cy0), dw_, dh_)
+        else:
+            self._view_img_rect = (ox, oy, new_w, new_h)
+            self._view_src_rect = (cx0, cy0, src.shape[1], src.shape[0])
+        self._view_base = display.copy()
 
         if self.layer_panel is not None:
             display = self.layer_panel.apply_overlay(display)
@@ -778,6 +788,12 @@ class PreviewWindow(QWidget):
 
         draw = display.copy()
         disp_h, disp_w = draw.shape[:2]
+
+        # Scale bar, crosshair, HUD and flashes go on the image, not on the
+        # letterbox bars around it: in a bar they are off the picture, and Save
+        # View (full-resolution frame) cannot carry them.
+        ix, iy, img_w, img_h = self._view_img_rect
+        img = draw[iy:iy + img_h, ix:ix + img_w]
 
         sb = self.get_scale_bar_pixels(self.magnification)
         if sb and self.show_scale_bar:
@@ -789,37 +805,37 @@ class PreviewWindow(QWidget):
             offset = 20
             bar_h = 4
             color = (255,255,255) if self.scale_bar_color=='White' else (0,0,0)
-            x1 = max(0, disp_w - disp_bar - offset)
-            y1 = disp_h - offset
-            x2 = disp_w - offset
-            y2 = disp_h - offset
-            cv2.rectangle(draw, (x1, y1-bar_h), (x2, y2), color, -1)
+            x1 = max(0, img_w - disp_bar - offset)
+            y1 = img_h - offset
+            x2 = img_w - offset
+            y2 = img_h - offset
+            cv2.rectangle(img, (x1, y1-bar_h), (x2, y2), color, -1)
             (tw, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
-            cv2.putText(draw, label, (x1 + (disp_bar-tw)//2, y1-8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
+            cv2.putText(img, label, (x1 + (disp_bar-tw)//2, y1-8), cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 1)
 
         # Crosshair — full-screen with ticks, or small marker
-        cx_disp = disp_w // 2
-        cy_disp = disp_h // 2
+        cx_disp = img_w // 2
+        cy_disp = img_h // 2
         if self.show_full_crosshair:
             sb = self.get_scale_bar_pixels(self.magnification)
             _ppm = sb[2] if sb else None
-            self._draw_full_crosshair(draw, disp_w, disp_h, _ppm, sx)
+            self._draw_full_crosshair(img, img_w, img_h, _ppm, sx)
         elif self.show_center_crosshair:
-            cv2.drawMarker(draw, (cx_disp, cy_disp), (0, 255, 0),
+            cv2.drawMarker(img, (cx_disp, cy_disp), (0, 255, 0),
                            markerType=cv2.MARKER_CROSS, markerSize=20, thickness=1)
 
         if self.show_hud:
-            self._draw_hud(draw)
+            self._draw_hud(img)
 
         # Mag flash (triggered by gamepad X button)
         if self._mag_flash_text and time.time() < self._mag_flash_until:
             font, scale, thick = cv2.FONT_HERSHEY_SIMPLEX, 3.0, 6
             (tw, th), bl = cv2.getTextSize(self._mag_flash_text, font, scale, thick)
-            tx = (disp_w - tw) // 2
-            ty = (disp_h + th) // 2
-            cv2.putText(draw, self._mag_flash_text, (tx + 2, ty + 2),
+            tx = (img_w - tw) // 2
+            ty = (img_h + th) // 2
+            cv2.putText(img, self._mag_flash_text, (tx + 2, ty + 2),
                         font, scale, (0, 0, 0), thick + 2)
-            cv2.putText(draw, self._mag_flash_text, (tx, ty),
+            cv2.putText(img, self._mag_flash_text, (tx, ty),
                         font, scale, (0, 255, 0), thick)
 
 
@@ -963,6 +979,20 @@ class PreviewWindow(QWidget):
         except Exception:
             pass
             
+    def render_saved_view(self):
+        """Save View: the region shown, at full frame resolution, with every
+        annotation visible on the image (vision/saved_view.py). BGR uint8, or
+        None before the first frame."""
+        from vision import saved_view
+        rect = getattr(self, '_view_src_rect', None)
+        frame = getattr(self, '_last_raw_frame', None)
+        if rect is None or frame is None:
+            return None
+        return saved_view.render(frame, rect, self._ip_lut,
+                                 getattr(self, '_view_base', None),
+                                 getattr(self, 'last_output_frame', None),
+                                 self._view_img_rect)
+
     def get_clean_frame(self):
         """Return the latest frame without any UI annotations (scale bar, crosshair, etc).
         Flat-field correction is applied but overlays are not.  Full sensor resolution."""
