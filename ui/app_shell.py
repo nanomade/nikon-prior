@@ -243,7 +243,7 @@ class _InlineStageReadout(QWidget):
         mm = self._sc.motor_manager
         for ax in ("X", "Y", "Z"):
             try:
-                v = mm.get_position_units(ax)
+                v = mm.get_position_units_cached(ax)   # GUI timer: cache, no serial
                 if v is not None:
                     self._lbl[ax].setText(f"{ax}: {v:+.3f} mm")
             except Exception:

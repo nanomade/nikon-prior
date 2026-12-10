@@ -12,6 +12,7 @@ def create_motor_manager():
         mm = PriorMotorManager()
         mm.connect()
         logger.info("ProScan III connected on %s", mm.port)
+        mm.start_position_poll()
         return mm
     except Exception as exc:
         logger.warning("ProScan III not available (%s) — using mock motors", exc)

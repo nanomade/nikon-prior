@@ -64,6 +64,15 @@ class AlviumCameraManager:
         self._latest_frame: np.ndarray | None = None
         self._streaming: bool = False
 
+        # Display path (read_display): an optional processor (temporal average
+        # + flat-field, registered by the preview) runs here on Vimba's
+        # thread, and each new frame gets a sequence number so the preview
+        # skips timer ticks with nothing new instead of reprocessing a copy.
+        # read() keeps returning raw frames (the flat-field build needs them).
+        self.frame_processor = None
+        self._seq: int = 0
+        self._latest_display: np.ndarray | None = None
+
         # Software downscale applied after debayering when hardware binning is not
         # available (camera implements BinningHorizontal as a sensor ROI crop).
         # Factor 1 = no scaling.  Set by _apply_live_resolution.
@@ -347,8 +356,17 @@ class AlviumCameraManager:
         if frame.get_status() == vmbpy.FrameStatus.Complete:
             try:
                 debayered = self._apply_software_scale(self._debayer(frame))
+                shown = debayered
+                proc = self.frame_processor
+                if proc is not None:
+                    try:
+                        shown = proc(debayered)
+                    except Exception as exc:     # never lose the live image
+                        logger.warning("Frame processor error: %s", exc)
                 with self._frame_lock:
                     self._latest_frame = debayered
+                    self._latest_display = shown
+                    self._seq += 1
             except Exception as exc:
                 logger.warning("Frame callback error: %s", exc)
         cam.queue_frame(frame)
@@ -356,6 +374,20 @@ class AlviumCameraManager:
     # ------------------------------------------------------------------
     # Frame acquisition
     # ------------------------------------------------------------------
+
+    def read_display(self) -> tuple[int | None, np.ndarray | None]:
+        """(sequence number, processed frame) of the newest streamed frame.
+
+        The frame is the frame_processor's output (or the raw frame without
+        one), shared, not copied: callers must not modify it in place. A
+        repeated sequence number means no new frame since the last call.
+        (None, None) when not streaming in live mode — fall back to read()."""
+        if self._mode != "live" or not self._streaming:
+            return None, None
+        with self._frame_lock:
+            if self._latest_display is None:
+                return None, None
+            return self._seq, self._latest_display
 
     def read(self) -> tuple[bool, np.ndarray | None]:
         """Grab one frame and return (success, BGR numpy array).
@@ -520,6 +552,8 @@ class MockCameraManager:
         self._mode = "live"
         self.live_is_true_binning = True
         self._wb = {'Red': 1.0, 'Blue': 1.0}
+        self.frame_processor = None
+        self._seq = 0
 
     def connect(self) -> bool:
         logger.info("MockCameraManager active (no hardware)")
@@ -548,6 +582,16 @@ class MockCameraManager:
         self.native_width  = SENSOR_WIDTH
         self.native_height = SENSOR_HEIGHT
         self._mode = "capture"
+
+    def read_display(self) -> tuple[int, np.ndarray]:
+        """As AlviumCameraManager.read_display; the mock has no camera thread,
+        so it makes and processes a frame on the caller's thread."""
+        ok, frame = self.read()
+        proc = self.frame_processor
+        if proc is not None:
+            frame = proc(frame)
+        self._seq += 1
+        return self._seq, frame
 
     def read(self) -> tuple[bool, np.ndarray]:
         h, w = self.native_height, self.native_width

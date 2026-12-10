@@ -50,6 +50,15 @@ class PriorMotorManager:
         # Cached positions (counts) — updated from hardware on connect
         self._pos = {ax: 0 for ax in _AXES}
 
+        # Background position poll (start_position_poll): the GUI reads the
+        # cache (get_position_units_cached) instead of a serial round trip
+        # per readout — at 9600 baud one P query is ~25 ms, and the stage
+        # panel, readout and HUD used to send ~9 of them every 200 ms on the
+        # GUI thread.
+        self._poll_thread: threading.Thread | None = None
+        self._poll_stop = threading.Event()
+        self._pos_time: float = 0.0          # time.monotonic() of the last P reply
+
     # ------------------------------------------------------------------
     # Config
     # ------------------------------------------------------------------
@@ -104,6 +113,7 @@ class PriorMotorManager:
         return ports[0] if ports else None
 
     def close(self):
+        self.stop_position_poll()
         if self.ser:
             try:
                 self.ser.close()
@@ -154,11 +164,11 @@ class PriorMotorManager:
         parts = resp.split(",")
         if len(parts) >= 3:
             try:
-                self._pos["X"] = int(parts[0])
-                self._pos["Y"] = int(parts[1])
-                self._pos["Z"] = int(parts[2])
+                x, y, z = int(parts[0]), int(parts[1]), int(parts[2])
             except ValueError:
-                pass
+                return
+            self._pos["X"], self._pos["Y"], self._pos["Z"] = x, y, z
+            self._pos_time = time.monotonic()
 
     def get_position(self, axis: str) -> int:
         """Return current position in encoder counts."""
@@ -172,6 +182,43 @@ class PriorMotorManager:
         step = cfg.get("step", 0.0001)
         invert = cfg.get("invert", 1)
         return self.get_position(ax) * step * invert
+
+    def get_position_units_cached(self, axis: str) -> float | None:
+        """Last polled position in mm — no serial traffic, safe on the GUI
+        thread. For readouts only: never base an absolute move on it (the
+        cache is up to one poll period old)."""
+        if self._pos_time == 0.0:
+            return None
+        ax = axis.upper()
+        cfg = self.step_config.get(ax, {})
+        return self._pos.get(ax, 0) * cfg.get("step", 0.0001) * cfg.get("invert", 1)
+
+    def start_position_poll(self, interval_s: float = 0.15):
+        """Refresh the position cache from a daemon thread every interval_s.
+
+        Refreshes the same cache the GUI readouts used to refresh on every
+        call (and that moves use for the axes they leave unchanged), so move
+        behaviour is as before — the queries just leave the GUI thread. The
+        serial lock interleaves them with commands."""
+        if self._poll_thread is not None and self._poll_thread.is_alive():
+            return
+        self._poll_stop.clear()
+
+        def _run():
+            while not self._poll_stop.wait(interval_s):
+                if self.connected():
+                    self._refresh_positions()
+
+        self._poll_thread = threading.Thread(
+            target=_run, name="prior-position-poll", daemon=True)
+        self._poll_thread.start()
+
+    def stop_position_poll(self):
+        self._poll_stop.set()
+        t = self._poll_thread
+        if t is not None and t is not threading.current_thread():
+            t.join(timeout=1.0)
+        self._poll_thread = None
 
     # ------------------------------------------------------------------
     # Movement — internal (counts)

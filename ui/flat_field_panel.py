@@ -54,6 +54,10 @@ class FlatFieldPanel(QWidget):
         self._gain_scaled       = None
         self._gain_scaled_shape = None
         self._corr_buf          = None
+        # apply_correction runs on the camera thread (camera frame_processor),
+        # so it reads a plain flag, not the checkbox, and locks its buffer.
+        self._enabled           = False
+        self._corr_lock         = threading.Lock()
 
         # ── Collection group ──────────────────────────────────────────────
         col_group = QGroupBox("Automatic background collection")
@@ -109,6 +113,7 @@ class FlatFieldPanel(QWidget):
         self._enable_chk = QCheckBox("Apply correction to preview")
         self._enable_chk.setChecked(False)
         self._enable_chk.setEnabled(False)
+        self._enable_chk.toggled.connect(lambda on: setattr(self, "_enabled", bool(on)))
         cor_grid.addWidget(self._enable_chk, 0, 0, 1, 3)
 
         cor_grid.addWidget(QLabel("Smoothing σ:"), 1, 0)
@@ -290,17 +295,21 @@ class FlatFieldPanel(QWidget):
         Returns the corrected uint8 BGR frame, or the original if correction
         is disabled or no background has been built.
         """
-        if not self._enable_chk.isChecked() or self._gain is None:
+        gain0 = self._gain          # one read: the GUI thread may swap it
+        if not self._enabled or gain0 is None:
             return frame
+        with self._corr_lock:
+            return self._apply_gain(frame, gain0)
 
+    def _apply_gain(self, frame, gain0):
         # Use the precomputed gain map (luminance-based: vignetting is achromatic,
         # so one map for all channels avoids colour artefacts).  Resize to the
         # frame only when the resolution differs, caching the result.
-        if self._gain.shape[:2] == frame.shape[:2]:
-            gain = self._gain
+        if gain0.shape[:2] == frame.shape[:2]:
+            gain = gain0
         else:
             if self._gain_scaled_shape != frame.shape[:2]:
-                g = cv2.resize(self._gain, (frame.shape[1], frame.shape[0]),
+                g = cv2.resize(gain0, (frame.shape[1], frame.shape[0]),
                                interpolation=cv2.INTER_LINEAR)
                 self._gain_scaled = g[:, :, None]
                 self._gain_scaled_shape = frame.shape[:2]

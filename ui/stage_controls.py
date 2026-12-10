@@ -298,9 +298,10 @@ class StageControlWindow(QWidget):
         # Read actual motor positions
         mx = my = mz = None
         try:
-            mx = self.motor_manager.get_position_units("X")
-            my = self.motor_manager.get_position_units("Y")
-            mz = self.motor_manager.get_position_units("Z")
+            # Cached (background poll): this runs every 200 ms on the GUI thread.
+            mx = self.motor_manager.get_position_units_cached("X")
+            my = self.motor_manager.get_position_units_cached("Y")
+            mz = self.motor_manager.get_position_units_cached("Z")
             self.unit_display.setText(
                 f"Motor     X: {_fmt(mx)}   Y: {_fmt(my)}   Z: {_fmt(mz)} (rel)"
             )

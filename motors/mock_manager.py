@@ -81,6 +81,9 @@ class MockMotorManager:
         factor = self.step_config.get(axis, {}).get("invert", 1)
         return self._positions_steps.get(axis, 0) * step_size * factor
 
+    def get_position_units_cached(self, axis: str) -> float:
+        return self.get_position_units(axis)
+
     def get_speed(self, axis: str):
         return 0
 

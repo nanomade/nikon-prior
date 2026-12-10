@@ -1,6 +1,7 @@
 # camera_stage_refactor/ui/preview.py
 
 import collections
+import threading
 import cv2
 import numpy as np
 import time
@@ -57,6 +58,14 @@ class PreviewWindow(QWidget):
         self._last_raw_frame = None
         self._avg_n = 1                  # 1 = off; set via set_temporal_average()
         self._avg_buf = collections.deque()
+        self._avg_sum = None             # running float32 sum of _avg_buf
+        self._proc_lock = threading.Lock()
+        self._last_seq = None            # read_display sequence of the shown frame
+        self._last_render_t = 0.0
+        # Averaging + flat-field run on the camera thread (camera_manager
+        # read_display); the GUI timer only renders new frames.
+        if hasattr(self.cap, "frame_processor"):
+            self.cap.frame_processor = self._process_frame
 
         self.display_offset = (0, 0)
         self.display_scale = (1.0, 1.0)
@@ -453,7 +462,7 @@ class PreviewWindow(QWidget):
                     ("X", ".3f", "mm"), ("Y", ".3f", "mm"), ("Z", ".4f", "mm"),
                 ]:
                     try:
-                        v = mm.get_position_units(axis)
+                        v = mm.get_position_units_cached(axis)   # no serial on the GUI thread
                         lines.append(f"{axis}: {v:{fmt}} {unit}" if v is not None
                                      else f"{axis}: N/A")
                     except Exception:
@@ -705,27 +714,57 @@ class PreviewWindow(QWidget):
 
     def set_temporal_average(self, n):
         """Set rolling-average depth. n=1 disables averaging."""
-        self._avg_n = max(1, int(n))
-        self._avg_buf.clear()
+        with self._proc_lock:
+            self._avg_n = max(1, int(n))
+            self._avg_buf.clear()
+            self._avg_sum = None
+
+    def _process_frame(self, frame):
+        """Temporal average, then flat-field: the frame the preview shows and
+        _last_raw_frame holds. Runs on the camera thread when the camera
+        streams (cap.frame_processor), else on the GUI thread.
+
+        The average is a running sum (add the new frame, subtract the one
+        leaving the window) rather than a mean over N buffers per frame;
+        the inputs are integers, so the float32 sum stays exact."""
+        with self._proc_lock:
+            n = self._avg_n
+            if n > 1:
+                f32 = frame.astype(np.float32)
+                if self._avg_sum is None or self._avg_sum.shape != f32.shape:
+                    self._avg_buf.clear()
+                    self._avg_sum = np.zeros_like(f32)
+                self._avg_buf.append(f32)
+                self._avg_sum += f32
+                while len(self._avg_buf) > n:
+                    self._avg_sum -= self._avg_buf.popleft()
+                frame = (self._avg_sum / len(self._avg_buf)).astype(frame.dtype)
+        fp = self.flat_field_panel
+        if fp is not None:
+            frame = fp.apply_correction(frame)
+        return frame
 
     def update_frame(self):
-        ret, frame = self.cap.read()
-        if not ret:
+        # Newest processed frame from the camera thread; a repeated sequence
+        # number means nothing new arrived since the last tick, so skip.
+        read_display = getattr(self.cap, "read_display", None)
+        seq, frame = read_display() if read_display else (None, None)
+        if frame is None:
+            # Not streaming (capture mode, or a camera without read_display):
+            # read and process here, as before.
+            ret, frame = self.cap.read()
+            if not ret:
+                return
+            frame = self._process_frame(frame)
+        elif seq == self._last_seq and time.monotonic() - self._last_render_t < 0.1:
+            # Same frame: redraw at most every 100 ms so the HUD, stage
+            # readout and measure rubber band stay live on slow exposures.
             return
-
-        # Temporal averaging: average last N raw frames to suppress
-        # AC-lighting flicker and reduce camera noise.
-        if self._avg_n > 1:
-            self._avg_buf.append(frame.astype(np.float32))
-            while len(self._avg_buf) > self._avg_n:
-                self._avg_buf.popleft()
-            frame = np.mean(self._avg_buf, axis=0).astype(np.uint8)
+        self._last_seq = seq
+        self._last_render_t = time.monotonic()
 
         orig_h, orig_w = frame.shape[:2]
         lw, lh = self.image_label.width(), self.image_label.height()
-
-        if self.flat_field_panel is not None:
-            frame = self.flat_field_panel.apply_correction(frame)
 
         # Display-only brightness/contrast/gamma LUT. _last_raw_frame (and hence
         # Capture Frame / eyedropper / autofocus) stays unprocessed.
