@@ -16,7 +16,7 @@ class PreviewWindow(QWidget):
     _warned_calibrations = set()  # suppress repeated per-frame warnings
     color_sampled = pyqtSignal(int, int, int)  # r, g, b — emitted after eyedropper pick
 
-    def __init__(self, controller):
+    def __init__(self, controller, cap=None):
         super().__init__()
         self.setWindowTitle("Camera Preview")
         self.controller = controller
@@ -26,7 +26,9 @@ class PreviewWindow(QWidget):
         # width) — the frame width encodes the binning level, so no separate
         # binning correction is needed at lookup time.
 
-        self.cap = create_camera_manager()
+        # main.py opens the camera on a worker thread and hands it in, so the
+        # GUI thread stays responsive during the multi-second Vimba start-up.
+        self.cap = cap if cap is not None else create_camera_manager()
         self.native_width  = self.cap.native_width
         self.native_height = self.cap.native_height
         print(f"Camera ready: {self.native_width}×{self.native_height}")

@@ -25,6 +25,8 @@ Permanent alternative: pip install opencv-python-headless
 import logging
 import os
 import sys
+import threading
+import time
 
 from PyQt5.QtWidgets import QApplication, QSplashScreen
 
@@ -39,10 +41,11 @@ _qapp = QApplication(sys.argv)
 _qapp.setApplicationName("nikon-prior")
 _qapp.setDesktopFileName("nikon-prior")
 
-from PyQt5.QtCore import QPoint, Qt, QTimer
+from PyQt5.QtCore import QEventLoop, QPoint, Qt, QTimer
 from PyQt5.QtGui import QColor, QFont, QPainter, QPixmap
 
 from controller import Controller
+from camera_manager import create_camera_manager
 from motors.factory import create_motor_manager
 from pixel_intensity_panel import PixelIntensityPanel
 from ui.app_shell import AppShell
@@ -158,11 +161,61 @@ class Application:
         self._splash.show()
         self.app.processEvents()
 
-        self._splash_msg("Connecting ProScan III stage…")
-        self.motor_manager = create_motor_manager()
+        # Stage and camera open on worker threads, in parallel, while this
+        # thread keeps the event loop serviced: either can take seconds (baud
+        # scan; Vimba start-up + camera open + stream start), and GNOME offers
+        # "Force Quit" when a window stops answering for ~5 s.
+        self._splash_msg("Connecting stage and camera…")
+        t0 = time.monotonic()
+        # NIKON_CAMERA_MAIN_THREAD=1: open the camera on this thread instead
+        # (the pre-2026-12-10 behaviour), should Vimba ever object.
+        jobs = {"stage": create_motor_manager}
+        cam_on_main = os.environ.get("NIKON_CAMERA_MAIN_THREAD") == "1"
+        if not cam_on_main:
+            jobs["camera"] = create_camera_manager
+        res = self._run_responsive(jobs)
+        self.motor_manager = res["stage"]
+        self._camera = create_camera_manager() if cam_on_main else res["camera"]
+        print(f"[startup] stage + camera ready in {time.monotonic() - t0:.1f} s")
         self.controller = Controller()
-        self._splash_msg("Opening Alvium camera & building interface…")
+        self._splash_msg("Building interface…")
+        self._step_t = time.monotonic()
         self._init_windows()
+
+    def _run_responsive(self, jobs: dict) -> dict:
+        """Run each callable on its own thread; keep processing GUI events
+        until all are done. Returns {name: result}; re-raises the first
+        exception. (Only for work that touches no Qt objects.)"""
+        results, errors = {}, {}
+
+        def _wrap(name, fn):
+            try:
+                results[name] = fn()
+            except BaseException as exc:          # surfaced on the GUI thread
+                errors[name] = exc
+
+        threads = [threading.Thread(target=_wrap, args=(n, f), name=f"startup-{n}",
+                                    daemon=True) for n, f in jobs.items()]
+        for t in threads:
+            t.start()
+        while any(t.is_alive() for t in threads):
+            self.app.processEvents(QEventLoop.AllEvents, 50)
+            for t in threads:
+                t.join(0.02)
+        for name in jobs:
+            if name in errors:
+                raise errors[name]
+        return results
+
+    def _step(self, name: str):
+        """Between panel constructions: let queued events (window-manager
+        pings, splash repaint) through, and log any slow step."""
+        now = time.monotonic()
+        dt = now - getattr(self, "_step_t", now)
+        if dt > 0.5:
+            print(f"[startup] {name}: {dt:.1f} s")
+        self._step_t = now
+        self.app.processEvents()
 
     def _splash_msg(self, text: str):
         sp = getattr(self, "_splash", None)
@@ -195,17 +248,22 @@ class Application:
     def _init_windows(self):
         mm = self.motor_manager
 
-        self.preview = PreviewWindow(self.controller)
+        self.preview = PreviewWindow(self.controller, cap=self._camera)
+        self._step("preview")
         self.preview.motor_manager = mm
         self.controls = ControlWindow(self.controller, self.preview)
+        self._step("controls")
         self._splash_msg("Building panels…")
 
         self.stage_controls = StageControlWindow(self.preview, mm)
+        self._step("stage_controls")
         self.preview.stage_controls = self.stage_controls
         self.position_manager = PositionManagerWindow(self.stage_controls)
+        self._step("position_manager")
         self.stage_controls.position_manager = self.position_manager
 
         self.focus_panel = FocusPanel(self.stage_controls)
+        self._step("focus_panel")
         self.stage_controls.focus_panel = self.focus_panel
 
         self.autofocus_panel = AutoFocusPanel(
@@ -213,6 +271,7 @@ class Application:
             preview_obj=self.preview,
             stage_controls=self.stage_controls,
         )
+        self._step("autofocus_panel")
         self.controller.magnification_changed.connect(
             self.autofocus_panel.apply_defaults_for_mag
         )
@@ -225,6 +284,7 @@ class Application:
             autofocus_panel=self.autofocus_panel,
             wafer_mapping_panel=None,
         )
+        self._step("focus_map_panel")
 
         self.wafer_mapping_panel = WaferMappingPanel(
             self.preview, mm, self.stage_controls,
@@ -232,23 +292,30 @@ class Application:
             focus_map_panel=self.focus_map_panel,
             controls=self.controls,
         )
+        self._step("wafer_mapping_panel")
         self.focus_map_panel.wafer_mapping_panel = self.wafer_mapping_panel
 
         self.layer_contrast_panel = LayerContrastPanel(self.preview)
+        self._step("layer_contrast_panel")
         self.flat_field_panel = FlatFieldPanel(self.preview, mm)
+        self._step("flat_field_panel")
         self.pixel_panel = PixelIntensityPanel(mm, self.preview)
+        self._step("pixel_panel")
         self.index_mark_panel = IndexMarkPanel(
             self.preview, mm, self.stage_controls
         )
+        self._step("index_mark_panel")
 
         self.edge_detection_panel = EdgeDetectionPanel(
             self.preview, mm,
             wafer_mapping_panel=self.wafer_mapping_panel,
         )
+        self._step("edge_detection_panel")
 
         self.file_save_panel = FileSavePanel(
             self.preview, mm, self.controls,
         )
+        self._step("file_save_panel")
 
         self.gamepad_panel = GamepadPanel(
             self.stage_controls, self.controller,
@@ -256,6 +323,7 @@ class Application:
             preview=self.preview,
             controls=self.controls,
         )
+        self._step("gamepad_panel")
 
         self.launcher = LauncherWindow(
             self.preview,
@@ -274,6 +342,7 @@ class Application:
             edge_detection_panel=self.edge_detection_panel,
             file_save_panel=self.file_save_panel,
         )
+        self._step("launcher")
 
         # Three-column shell is the primary window.  The Launcher and all
         # floating panels remain available (opened on demand from the shell).
@@ -295,6 +364,7 @@ class Application:
             gamepad_panel=self.gamepad_panel,
             pixel_panel=self.pixel_panel,
         )
+        self._step("shell")
 
     def run(self):
         self.app.setQuitOnLastWindowClosed(False)
