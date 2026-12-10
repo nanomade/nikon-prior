@@ -50,15 +50,20 @@ class _DetentSlider(QSlider):
         super().__init__(Qt.Horizontal, parent)
         self._detent = detent
 
+    def set_detent(self, detent):
+        """Move the notch (None = no notch, no snap)."""
+        self._detent = detent
+        self.update()
+
     def mouseReleaseEvent(self, event):
         super().mouseReleaseEvent(event)
-        if abs(self.value() - self._detent) <= 2:
+        if self._detent is not None and abs(self.value() - self._detent) <= 2:
             self.setValue(self._detent)
 
     def paintEvent(self, event):
         super().paintEvent(event)
         lo, hi = self.minimum(), self.maximum()
-        if lo == hi:
+        if lo == hi or self._detent is None:
             return
         opt = QStyleOptionSlider()
         self.initStyleOption(opt)
@@ -156,7 +161,7 @@ class ControlWindow(QWidget):
         self._wb_save_timer.timeout.connect(self._save_wb)
 
         wb_row.addWidget(QLabel("R"))
-        self._wb_red_slider = QSlider(Qt.Horizontal)
+        self._wb_red_slider = _DetentSlider(detent=None)
         self._wb_red_slider.setRange(5, 160)      # value/20 → 0.25–8.00
         self._wb_red_text = QLineEdit("1.00")
         self._wb_red_text.setFixedWidth(44)
@@ -181,7 +186,7 @@ class ControlWindow(QWidget):
         wb_row.addWidget(self._wb_red_text)
 
         wb_row.addWidget(QLabel("B"))
-        self._wb_blue_slider = QSlider(Qt.Horizontal)
+        self._wb_blue_slider = _DetentSlider(detent=None)
         self._wb_blue_slider.setRange(5, 160)
         self._wb_blue_text = QLineEdit("1.00")
         self._wb_blue_text.setFixedWidth(44)
@@ -215,11 +220,22 @@ class ControlWindow(QWidget):
         auto_wb_btn.clicked.connect(self._trigger_auto_wb)
         wb_row.addWidget(auto_wb_btn)
 
+        # Rig WB (calibration.json camera_wb — a system constant, no in-app
+        # setter): the blue notch on both sliders; Reset WB returns to it.
+        self._wb_reset_btn = QPushButton("Reset")
+        self._wb_reset_btn.clicked.connect(self._reset_wb)
+        wb_row.addWidget(self._wb_reset_btn)
+
         grid.addLayout(wb_row, 2, 1, 1, 2)
 
-        # Apply the rig's WB defaults from focus_presets.json (tungsten R/B
-        # gains, kept up to date by the debounced save). setValue fires
+        # Startup WB: the rig constant (calibration.json camera_wb) when set,
+        # so a session's slider changes don't carry into the next launch;
+        # else the last-used values in focus_presets.json. setValue fires
         # valueChanged, which pushes the ratios to the camera.
+        self._wb_default = None     # (red, blue) BalanceRatio
+        self._load_wb_default()
+        if self._wb_default is not None:
+            self._wb_defaults = {"red": self._wb_default[0], "blue": self._wb_default[1]}
         self._wb_red_slider.setValue(max(5, min(160, round(self._wb_defaults["red"] * 20))))
         self._wb_blue_slider.setValue(max(5, min(160, round(self._wb_defaults["blue"] * 20))))
 
@@ -513,7 +529,8 @@ class ControlWindow(QWidget):
             print(f"[exposure] could not save preset: {exc}")
 
     # ------------------------------------------------------------------
-    # White balance persistence (focus_presets.json is the single WB store)
+    # White balance: rig constant in calibration.json (camera_wb); the last-used
+    # values in focus_presets.json are the fallback when it is unset
     # ------------------------------------------------------------------
 
     def _trigger_auto_wb(self):
@@ -546,8 +563,36 @@ class ControlWindow(QWidget):
         self._wb_blue_slider.blockSignals(False)
         self._wb_save_timer.start()
 
+    def _load_wb_default(self):
+        from core.rig_calibration import camera_wb
+        self._wb_default = camera_wb()
+        if self._wb_default is None:
+            self._wb_red_slider.set_detent(None)
+            self._wb_blue_slider.set_detent(None)
+            self._wb_reset_btn.setEnabled(False)
+            self._wb_reset_btn.setToolTip(
+                "No rig white balance in calibration.json (camera_wb).")
+            return
+        r, b = self._wb_default
+        self._wb_red_slider.set_detent(max(5, min(160, int(round(r * 20)))))
+        self._wb_blue_slider.set_detent(max(5, min(160, int(round(b * 20)))))
+        self._wb_reset_btn.setEnabled(True)
+        self._wb_reset_btn.setToolTip(
+            f"Return to the rig white balance: R {r:.2f}, B {b:.2f} "
+            f"(the blue notch; calibration.json camera_wb).")
+
+    def _reset_wb(self):
+        if self._wb_default is None:
+            return
+        r, b = self._wb_default
+        # setValue emits wb_*_changed → camera, and arms the save timer.
+        self._wb_red_slider.setValue(max(5, min(160, int(round(r * 20)))))
+        self._wb_blue_slider.setValue(max(5, min(160, int(round(b * 20)))))
+        print(f"[wb] reset to rig default: Red={r:.2f} Blue={b:.2f}")
+
     def _save_wb(self):
         """Persist current R/B WB ratios to focus_presets.json (debounced)."""
+        # Last-used values: the startup WB only when calibration.json has no camera_wb.
         try:
             try:
                 with open(_PRESETS_FILE) as fh:
@@ -667,8 +712,8 @@ class ControlWindow(QWidget):
             self._gain_slider.setValue(int(round(float(s["gain_db"]) * 10)))
         elif "gain" in s:   # legacy: whole dB int
             self._gain_slider.setValue(int(s["gain"]) * 10)
-        # WB is NOT restored from ui_settings — focus_presets.json is the
-        # single WB store (loaded at construction, saved on every change).
+        # WB is NOT restored from ui_settings — startup WB is calibration.json
+        # camera_wb (else focus_presets.json), set at construction.
         if "auto_exposure" in s:
             self._auto_exp_check.setChecked(bool(s["auto_exposure"]))
         if "binning" in s:

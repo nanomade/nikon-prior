@@ -56,6 +56,22 @@ def camera_rotation_deg() -> float:
         return 0.0
 
 
+def camera_wb() -> tuple[float, float] | None:
+    """Rig white balance (Alvium BalanceRatio red, blue); None if not set.
+
+    A system constant like the other calibrations (as in standa_stacker), not
+    a per-session setting: the app applies it at startup and Reset WB returns
+    to it.  There is deliberately no in-app "set" — edit calibration.json
+    `camera_wb: {"red": r, "blue": b}`.  Re-measure (Auto WB on a white
+    target, then read the ratios) after a lamp or camera change."""
+    d = load_rig_calibration().get('camera_wb') or {}
+    try:
+        r, b = float(d['red']), float(d['blue'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return (r, b) if r > 0 and b > 0 else None
+
+
 def objective_offsets() -> dict:
     return load_rig_calibration().get('objective_offsets', {}) or {}
 

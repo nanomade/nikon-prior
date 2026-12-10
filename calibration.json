@@ -1,7 +1,11 @@
 {
-  "_comment": "Per-rig calibration for nikon-257, read by core/rig_calibration.py. camera_rotation_deg: measure by moving the stage +X and fitting the apparent image angle (0.0 = uncalibrated placeholder). objective_offsets / parfocal_z_offsets: per-magnification offsets relative to 100x.",
+  "_comment": "Per-rig calibration for nikon-257, read by core/rig_calibration.py. camera_rotation_deg: measure by moving the stage +X and fitting the apparent image angle (0.0 = uncalibrated placeholder). objective_offsets / parfocal_z_offsets: per-magnification offsets relative to 100x. camera_wb: rig white balance (Alvium BalanceRatio R/B) under the tungsten lamp, applied at startup and by Reset WB; 1.5/2.5 = the focus_presets.json values tuned 2026-07-07.",
   "camera_rotation_deg": 0.0,
   "objective_offsets": {},
   "parfocal_z_offsets": {},
-  "resolution_offsets": {}
+  "resolution_offsets": {},
+  "camera_wb": {
+    "red": 1.5,
+    "blue": 2.5
+  }
 }
